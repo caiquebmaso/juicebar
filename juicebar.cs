@@ -1307,13 +1307,13 @@ class Coletor
             try
             {
                 var g = Windows_.Ler();
-                bool lerGatt = ciclo++ % 6 == 0;                   // LE: a cada ~2 min
+                bool lerGatt = ciclo++ % 8 == 0;                   // LE: a cada ~2 min
                 foreach (var x in g.Where(x => x.Bat < 0 && x.EnderecoLE != 0))
                 {
                     if (lerGatt || !gattCache.ContainsKey(x.EnderecoLE)) gattCache[x.EnderecoLE] = Gatt.Ler(x.EnderecoLE);
                     x.Bat = gattCache[x.EnderecoLE];
                 }
-                bool lerUsb = ciclo % 3 == 1;
+                bool lerUsb = ciclo % 4 == 1;                      // USB: a cada ~1 min
                 if (lerUsb)
                 {
                     // posta Bluetooth logo para nao esperar ate 5 s do receptor 2.4 GHz ao abrir
@@ -1328,7 +1328,7 @@ class Coletor
                 }
             }
             catch { }
-            acordar.WaitOne(20000);
+            acordar.WaitOne(15000);
         }
     }
 
@@ -1447,22 +1447,24 @@ class Coletor
         if (Mudou != null) Mudou();
     }
 
-    // O Fast Pair as vezes anuncia um lado como desconhecido (0x7F): no estojo, longe ou entre anuncios.
-    // Fica o ultimo valor conhecido de cada lado por 10 min; sem nenhum, o lado nao aparece.
+    // O Fast Pair as vezes anuncia um lado como desconhecido (0x7F) entre anuncios.
+    // Segura o valor anterior por poucos segundos para evitar piscar; se continuar 0x7F (ex.: fone no estojo), some rapido.
+    public const int JANELA_LADO_SEG = 15, JANELA_ESTOJO_SEG = 60;
     readonly Dictionary<string, Tuple<byte, DateTime>> ultimoLado = new Dictionary<string, Tuple<byte, DateTime>>();
 
     byte[] Lados(string id, byte[] bat)
     {
+        var agora = DateTime.Now;
         var r = new byte[3];
-        for (int k = 0; k < 3; k++) r[k] = Lado(id + "|" + k, bat[k]);
+        for (int k = 0; k < 3; k++) r[k] = ResolverLado(ultimoLado, id + "|" + k, bat[k], agora, k < 2 ? JANELA_LADO_SEG : JANELA_ESTOJO_SEG);
         return r;
     }
 
-    byte Lado(string chave, byte b)
+    public static byte ResolverLado(Dictionary<string, Tuple<byte, DateTime>> mem, string chave, byte b, DateTime agora, int janelaSeg)
     {
-        if ((b & 0x7F) <= 100) { ultimoLado[chave] = Tuple.Create(b, DateTime.Now); return b; }
+        if ((b & 0x7F) <= 100) { mem[chave] = Tuple.Create(b, agora); return b; }
         Tuple<byte, DateTime> u;
-        if (ultimoLado.TryGetValue(chave, out u) && (DateTime.Now - u.Item2).TotalMinutes < 10) return u.Item1;
+        if (mem.TryGetValue(chave, out u) && (agora - u.Item2).TotalSeconds < janelaSeg) return u.Item1;
         return 0x7F;
     }
 
@@ -1566,6 +1568,9 @@ class Widget : Form
     bool desenhado;
     string ultimaDica;
     Font fonteMenuRegular, fonteMenuNegrito;
+    N.WinEventDelegate hookCb;
+    IntPtr hookFg, hookTray;
+    uint hookPidTray;
 
     static string ArqPosicao { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "posicao.txt"); } }
 
@@ -1675,12 +1680,41 @@ class Widget : Form
         MouseEnter += (s, e) => { sobre = true; Desenhar(); };
         MouseLeave += (s, e) => { sobre = false; Desenhar(); };
 
-        relogio.Interval = EhWindows11() ? 800 : 1500;
+        relogio.Interval = EhWindows11() ? 250 : 1500;
         relogio.Tick += (s, e) => { if (!menu.Visible && !arrastando) Encaixar(); };
+    }
+
+    void InstalarHooks(IntPtr tray)
+    {
+        if (!modoWin11) return;
+        if (hookCb == null) hookCb = AoEventoJanela;
+        if (hookFg == IntPtr.Zero) hookFg = N.SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, hookCb, 0, 0, 0);
+        uint pidTray;
+        N.GetWindowThreadProcessId(tray, out pidTray);
+        if (pidTray != 0 && pidTray != hookPidTray)
+        {
+            if (hookTray != IntPtr.Zero) { N.UnhookWinEvent(hookTray); hookTray = IntPtr.Zero; }
+            hookTray = N.SetWinEventHook(0x8004, 0x8004, IntPtr.Zero, hookCb, pidTray, 0, 0);
+            hookPidTray = pidTray;
+        }
+    }
+
+    void RemoverHooks()
+    {
+        if (hookFg != IntPtr.Zero) { N.UnhookWinEvent(hookFg); hookFg = IntPtr.Zero; }
+        if (hookTray != IntPtr.Zero) { N.UnhookWinEvent(hookTray); hookTray = IntPtr.Zero; }
+        hookPidTray = 0;
+    }
+
+    void AoEventoJanela(IntPtr hook, uint evento, IntPtr hwnd, int idObj, int idChild, uint thread, uint tempo)
+    {
+        if (IsDisposed || menu.Visible || arrastando) return;
+        if (evento == 0x0003 || (evento == 0x8004 && idObj == 0 && (hwnd == barra || hwnd == IntPtr.Zero))) Encaixar();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        RemoverHooks();
         bandeja.Visible = false;
         bandeja.Dispose();
         if (fonteMenuRegular != null) fonteMenuRegular.Dispose();
@@ -1692,6 +1726,7 @@ class Widget : Form
     {
         relogio.Stop();
         checagem.Stop();
+        RemoverHooks();
         bandeja.Visible = false;
         bandeja.Dispose();
         col.Parar();
@@ -1700,7 +1735,7 @@ class Widget : Form
 
     protected override CreateParams CreateParams
     {
-        get { var cp = base.CreateParams; cp.ExStyle |= 0x00080000 | 0x08000000 | 0x00000080; return cp; }
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x00080000 | 0x08000000 | 0x00000080 | 0x00000008; return cp; }
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -1894,7 +1929,9 @@ class Widget : Form
         }
         catch { }
         IntPtr fg = N.GetForegroundWindow();
-        if (fg == IntPtr.Zero || fg == tray || fg == self || fg == det) return false;
+        if (fg == IntPtr.Zero || fg == tray || fg == self || fg == det || !N.IsWindowVisible(fg)) return false;
+        int cloaked = 0;
+        if (N.DwmGetWindowAttribute(fg, 14, out cloaked, 4) == 0 && cloaked != 0) return false;
         uint pidFg, pidTray;
         N.GetWindowThreadProcessId(fg, out pidFg);
         N.GetWindowThreadProcessId(tray, out pidTray);
@@ -1904,7 +1941,8 @@ class Widget : Form
         string c = cls.ToString();
         if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" ||
             c == "TopLevelWindowForOverflowXamlIsland" || c == "XamlExplorerHostIslandWindow_WASDK" ||
-            c == "Windows.UI.Core.CoreWindow")
+            c == "Windows.UI.Core.CoreWindow" || c == "Xaml_WindowedPopupClass" ||
+            c == "MultitaskingViewFrame" || c == "Shell_InputSwitchTopLevelWindow" || c == "TaskListThumbnailWnd")
             return false;
         N.RECT rf;
         if (!N.GetWindowRect(fg, out rf)) return false;
@@ -1963,6 +2001,7 @@ class Widget : Form
                 onde = Rectangle.Empty;
                 desenhado = false;
             }
+            InstalarHooks(tray);
 
             int ancora = int.MaxValue;
             IntPtr tn = N.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
@@ -1979,17 +2018,25 @@ class Widget : Form
             int xTela = Math.Max(rt.Left + 4, Math.Min(rt.Right - largura - 4, ancora - largura - 4 + offsetX));
             var novo = new Rectangle(xTela, rt.Top, largura, alt);
             bool vis = N.IsWindowVisible(Handle);
+            bool perdeuTopMost = (N.GetWindowLongPtr(Handle, -20).ToInt64() & 0x8L) == 0;
+            bool zMudar = !vis || perdeuTopMost || BarraNaFrente(Handle, tray);
             if (novo != onde || !vis)
             {
                 bool tamMudou = novo.Width != onde.Width || novo.Height != onde.Height || !desenhado;
+                onde = novo;
+                if (tamMudou)
+                {
+                    // UpdateLayeredWindow aplica posicao + tamanho + bitmap atomicamente, evitando piscar no resize
+                    Desenhar();
+                    if (zMudar)
+                        N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | (vis ? 0u : 0x0040u));
+                    return true;
+                }
                 uint flags = 0x0010 | (vis ? 0u : 0x0040u); // SWP_NOACTIVATE | SWP_SHOWWINDOW se invisivel
-                bool zMudar = !vis || BarraNaFrente(Handle, tray);
                 if (!zMudar) flags |= 0x0004;               // SWP_NOZORDER: evita brigar com flyouts (^)
                 N.SetWindowPos(Handle, zMudar ? new IntPtr(-1) : IntPtr.Zero, novo.X, novo.Y, novo.Width, novo.Height, flags);
-                onde = novo;
-                if (tamMudou) { Desenhar(); return true; }
             }
-            else if (BarraNaFrente(Handle, tray))
+            else if (zMudar)
             {
                 // So re-eleva se a barra realmente passou na frente do widget (nao quando um popup como ^ abriu)
                 N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
@@ -2146,7 +2193,15 @@ class Widget : Form
             var tam = new N.SIZE { cx = bmp.Width, cy = bmp.Height };
             var orig = new N.POINT();
             var bl = new N.BLEND { Op = 0, Flags = 0, Alpha = 255, Format = 1 };
-            N.UpdateLayeredWindow(Handle, tela, IntPtr.Zero, ref tam, mem, ref orig, 0, ref bl, 2);
+            if (modoWin11)
+            {
+                var dst = new N.POINT { x = onde.X, y = onde.Y };
+                N.UpdateLayeredWindow(Handle, tela, ref dst, ref tam, mem, ref orig, 0, ref bl, 2);
+            }
+            else
+            {
+                N.UpdateLayeredWindow(Handle, tela, IntPtr.Zero, ref tam, mem, ref orig, 0, ref bl, 2);
+            }
         }
         finally { N.SelectObject(mem, velho); N.DeleteObject(hbmp); N.DeleteDC(mem); N.ReleaseDC(IntPtr.Zero, tela); }
     }
@@ -2320,6 +2375,7 @@ static class N
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
     [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, IntPtr pDst, ref SIZE sz, IntPtr src, ref POINT pSrc, int key, ref BLEND bl, int flags);
+    [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref POINT pDst, ref SIZE sz, IntPtr src, ref POINT pSrc, int key, ref BLEND bl, int flags);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
     [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
@@ -2334,6 +2390,10 @@ static class N
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int max);
     [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
+    public delegate void WinEventDelegate(IntPtr hook, uint evento, IntPtr hwnd, int idObj, int idChild, uint thread, uint tempo);
+    [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr mod, WinEventDelegate cb, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
 }
 
 // ================================================================ atualizacoes (releases do GitHub)
@@ -2575,6 +2635,13 @@ static class Testes
         // Fast Pair: 2C FE | flags | campo 0x33 (3 bytes, tipo 3) E=90 D=35 estojo=60 carregando
         var fp = FastPair.Decodificar(new byte[] { 0x2C, 0xFE, 0x00, 0x33, 90, 35, 0x80 | 60 });
         Conferir("Fast Pair E/D/estojo", "5A-23-BC", fp == null ? "nada" : BitConverter.ToString(fp));
+
+        // Fast Pair lado desconhecido (0x7F): segura por 15s (evita piscar), depois limpa
+        var memLado = new Dictionary<string, Tuple<byte, DateTime>>();
+        var t0 = new DateTime(2026, 11, 28, 18, 40, 0);
+        Conferir("Fast Pair lado valido", (byte)70, Coletor.ResolverLado(memLado, "d|1", 70, t0, Coletor.JANELA_LADO_SEG));
+        Conferir("Fast Pair 0x7F dentro de 10s mantem", (byte)70, Coletor.ResolverLado(memLado, "d|1", 0x7F, t0.AddSeconds(10), Coletor.JANELA_LADO_SEG));
+        Conferir("Fast Pair 0x7F apos 16s some", (byte)0x7F, Coletor.ResolverLado(memLado, "d|1", 0x7F, t0.AddSeconds(16), Coletor.JANELA_LADO_SEG));
 
         // Main em STA (sem isso a area de transferencia falha: "Copiar diagnostico" da 1.1.0-beta/beta.2)
         var main = typeof(Programa).GetMethod("Main", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
