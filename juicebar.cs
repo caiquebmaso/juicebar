@@ -1268,18 +1268,37 @@ class Coletor
         if (Mudou != null) Mudou();
     }
 
+    readonly AutoResetEvent acordar = new AutoResetEvent(false);
+
     public string Iniciar()
     {
         if (Demo) { Postar(MontarDemo); return null; }
         CarregarPiores();
         var erro = fp.Iniciar();
         FastPairErro = erro;
+        Microsoft.Win32.SystemEvents.PowerModeChanged += AoMudarEnergia;
         var t = new Thread(Laco) { IsBackground = true, Name = "coletor" };
         t.Start();
         return erro;
     }
 
-    public void Parar() { fp.Parar(); }
+    public void Parar()
+    {
+        try { Microsoft.Win32.SystemEvents.PowerModeChanged -= AoMudarEnergia; } catch { }
+        fp.Parar();
+        try { acordar.Set(); } catch { }
+    }
+
+    void AoMudarEnergia(object s, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+        new Thread(() =>
+        {
+            Thread.Sleep(2000);
+            try { fp.Parar(); FastPairErro = fp.Iniciar(); } catch { }
+            try { acordar.Set(); } catch { }
+        }) { IsBackground = true }.Start();
+    }
 
     void Laco()
     {
@@ -1294,13 +1313,22 @@ class Coletor
                     if (lerGatt || !gattCache.ContainsKey(x.EnderecoLE)) gattCache[x.EnderecoLE] = Gatt.Ler(x.EnderecoLE);
                     x.Bat = gattCache[x.EnderecoLE];
                 }
-                Receptores.Resultado u = null;
-                if (ciclo % 3 == 1)                                 // USB/2.4 GHz: a cada ~1 min, nunca prende o Bluetooth
+                bool lerUsb = ciclo % 3 == 1;
+                if (lerUsb)
+                {
+                    // posta Bluetooth logo para nao esperar ate 5 s do receptor 2.4 GHz ao abrir
+                    Postar(() => { grupos = g; Montar(); });
+                    Receptores.Resultado u = null;
                     Receptores.ComPrazo(() => { u = Receptores.Ler(); }, 90000);
-                Postar(() => { grupos = g; if (u != null) usb = Manter(usb, u); Montar(); });
+                    if (u != null) Postar(() => { usb = Manter(usb, u); Montar(); });
+                }
+                else
+                {
+                    Postar(() => { grupos = g; Montar(); });
+                }
             }
             catch { }
-            Thread.Sleep(20000);
+            acordar.WaitOne(20000);
         }
     }
 
@@ -1383,17 +1411,24 @@ class Coletor
     {
         var lista = new List<Aparelho>();
         var fps = fp.Recentes();
-        foreach (var g in grupos.Where(x => x.Conectado && x.Bat >= 0))
+        var ativos = new HashSet<string>();
+        foreach (var g in grupos.Where(x => x.Conectado))
         {
-            var a = new Aparelho { Id = g.Cont.ToString(), Nome = Limpar(g.Nome), Tipo = g.Tipo, Fonte = "Windows" };
             string n = FastPair.Normal(g.Nome);
             var casado = n.Length >= 4 ? fps.FirstOrDefault(f => { var m = FastPair.Normal(f.Nome); return m == n || m.StartsWith(n) || n.StartsWith(m); }) : null;
+            if (casado == null && g.Bat < 0) continue;
+            var a = new Aparelho { Id = g.Cont.ToString(), Nome = Limpar(g.Nome), Tipo = g.Tipo, Fonte = "Windows" };
+            ativos.Add(a.Id);
             if (casado != null)
             {
                 a.Fonte = "Fast Pair";
                 a.Tipo = Tipo.Fone;
                 var lados = Lados(a.Id, casado.Bat);
-                if (lados[0] == 0x7F && lados[1] == 0x7F) a.Valores.Add(new Valor { Rotulo = "", Nivel = g.Bat });
+                if (lados[0] == 0x7F && lados[1] == 0x7F)
+                {
+                    if (g.Bat < 0) continue;
+                    a.Valores.Add(new Valor { Rotulo = "", Nivel = g.Bat });
+                }
                 else
                 {
                     if (lados[0] != 0x7F) a.Valores.Add(V("E", lados[0], true));
@@ -1404,6 +1439,8 @@ class Coletor
             else a.Valores.Add(new Valor { Rotulo = "", Nivel = g.Bat });
             lista.Add(a);
         }
+        foreach (var k in ultimoLado.Keys.Where(k => !ativos.Contains(k.Split('|')[0])).ToList())
+            ultimoLado.Remove(k);
         lista.AddRange(usb.Aparelhos);
         Aparelhos = lista.OrderBy(x => x.Tipo).ThenBy(x => x.Nome).ToList();
         Atualizado = DateTime.Now;
@@ -1455,6 +1492,15 @@ static class Visual
         return Color.FromArgb(255, 255, 255);
     }
 
+    public static Color CorBarra(int n, bool claro)
+    {
+        if (!claro) return Cor(n);
+        if (n < 0) return Color.FromArgb(110, 110, 110);
+        if (n <= 20) return Color.FromArgb(210, 45, 35);
+        if (n <= 40) return Color.FromArgb(195, 115, 0);
+        return Color.FromArgb(30, 30, 30);
+    }
+
     public static string Glifo(Tipo t)
     {
         switch (t)
@@ -1486,7 +1532,7 @@ static class Visual
         }
     }
 
-    static GraphicsPath Arredondado(RectangleF r, float raio)
+    public static GraphicsPath Arredondado(RectangleF r, float raio)
     {
         var p = new GraphicsPath(); float d = raio * 2;
         p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
@@ -1505,12 +1551,43 @@ class Widget : Form
     readonly System.Windows.Forms.Timer relogio = new System.Windows.Forms.Timer();
     readonly ToolTip dica = new ToolTip();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
+    readonly NotifyIcon bandeja = new NotifyIcon();
     readonly System.Windows.Forms.Timer checagem = new System.Windows.Forms.Timer();
+    readonly ToolStripMenuItem resetPos;
     bool procurando;
     IntPtr barra = IntPtr.Zero;
     Rectangle onde;
     int largura;
     bool sobre;
+    bool modoWin11;
+    int offsetX;
+    bool arrastando;
+    int arrasteMouseX, arrasteOffset0, arrasteMaxDelta;
+    bool desenhado;
+    string ultimaDica;
+    Font fonteMenuRegular, fonteMenuNegrito;
+
+    static string ArqPosicao { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "posicao.txt"); } }
+
+    void CarregarOffset()
+    {
+        try
+        {
+            int v;
+            if (File.Exists(ArqPosicao) && int.TryParse(File.ReadAllText(ArqPosicao).Trim(), out v)) offsetX = v;
+        }
+        catch { }
+    }
+
+    void SalvarOffset()
+    {
+        try
+        {
+            if (offsetX == 0) { if (File.Exists(ArqPosicao)) File.Delete(ArqPosicao); }
+            else File.WriteAllText(ArqPosicao, offsetX.ToString());
+        }
+        catch { }
+    }
 
     public Widget()
     {
@@ -1520,9 +1597,10 @@ class Widget : Form
         Location = new Point(-3000, -3000);
         Size = new Size(10, 40);
         Text = "Juicebar (barra)";
+        CarregarOffset();
         col = new Coletor(this);
         detalhes = new Detalhes(col);
-        col.Mudou += () => { Encaixar(); Desenhar(); AtualizarDica(); };
+        col.Mudou += () => { if (!Encaixar()) Desenhar(); AtualizarDica(); };
 
         menu.Items.Add("Detalhes", null, (s, e) => AbrirDetalhes());
         var atualizar = new ToolStripMenuItem("Procurar atualizações");
@@ -1536,30 +1614,88 @@ class Widget : Form
         pilhas.ToolTipText = "Aparelhos que informam a bateria por faixa (ex.: teclado Logitech K270) mostram a menor leitura das últimas 12 h. Use depois de trocar as pilhas.";
         pilhas.Click += (s, e) => col.ZerarPiores();
         menu.Items.Add(pilhas);
+        resetPos = new ToolStripMenuItem("Redefinir posição na barra");
+        resetPos.Click += (s, e) => { offsetX = 0; SalvarOffset(); Encaixar(); };
+        menu.Items.Add(resetPos);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Sair", null, (s, e) => { col.Parar(); Application.Exit(); });
+        menu.Items.Add("Sair", null, (s, e) => { Sair(); });
+        fonteMenuRegular = new Font(menu.Font, FontStyle.Regular);
+        fonteMenuNegrito = new Font(menu.Font, FontStyle.Bold);
         menu.Opening += (s, e) =>
         {
             auto.Checked = Inicio.Ligado();
             pilhas.Visible = col.TemPiores;
+            resetPos.Visible = modoWin11 && offsetX != 0;
             var r = Atualizador.Disponivel;
             atualizar.Text = r == null ? "Procurar atualizações" : "Atualizar para a versão " + r.Tag.TrimStart('v');
-            atualizar.Font = new Font(menu.Font, r == null ? FontStyle.Regular : FontStyle.Bold);
+            atualizar.Font = r == null ? fonteMenuRegular : fonteMenuNegrito;
             atualizar.Image = r == null ? null : PontoAmarelo(12);
         };
         dica.InitialDelay = 300;
+
+        try { bandeja.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        if (bandeja.Icon == null) bandeja.Icon = SystemIcons.Application;
+        bandeja.Text = "Juicebar";
+        bandeja.ContextMenuStrip = menu;
+        bandeja.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) AbrirDetalhes(); };
+        bandeja.Visible = true;
 
         // procura versao nova 20 s depois de abrir e depois a cada 6 h, sem avisar se nao tiver
         checagem.Interval = 20000;
         checagem.Tick += (s, e) => { checagem.Interval = 6 * 3600 * 1000; ProcurarAtualizacao(false); };
 
         // clique direito vem pelo WM_CONTEXTMENU (ver WndProc), para a barra do Windows nao abrir o menu dela
-        MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) AbrirDetalhes(); };
+        MouseDown += (s, e) =>
+        {
+            if (e.Button == MouseButtons.Left && modoWin11)
+            {
+                arrastando = true;
+                arrasteMouseX = Cursor.Position.X;
+                arrasteOffset0 = offsetX;
+                arrasteMaxDelta = 0;
+            }
+        };
+        MouseMove += (s, e) =>
+        {
+            if (!arrastando) return;
+            int dx = Cursor.Position.X - arrasteMouseX;
+            if (Math.Abs(dx) > arrasteMaxDelta) arrasteMaxDelta = Math.Abs(dx);
+            if (arrasteMaxDelta >= 5) { offsetX = arrasteOffset0 + dx; Encaixar(); }
+        };
+        MouseUp += (s, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                bool foiArraste = arrastando && arrasteMaxDelta >= 5;
+                arrastando = false;
+                if (foiArraste) SalvarOffset();
+                else AbrirDetalhes();
+            }
+        };
         MouseEnter += (s, e) => { sobre = true; Desenhar(); };
         MouseLeave += (s, e) => { sobre = false; Desenhar(); };
 
-        relogio.Interval = 1500;
-        relogio.Tick += (s, e) => { Encaixar(); };
+        relogio.Interval = EhWindows11() ? 800 : 1500;
+        relogio.Tick += (s, e) => { if (!menu.Visible && !arrastando) Encaixar(); };
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        bandeja.Visible = false;
+        bandeja.Dispose();
+        if (fonteMenuRegular != null) fonteMenuRegular.Dispose();
+        if (fonteMenuNegrito != null) fonteMenuNegrito.Dispose();
+        base.OnFormClosed(e);
+    }
+
+    void Sair()
+    {
+        relogio.Stop();
+        checagem.Stop();
+        bandeja.Visible = false;
+        bandeja.Dispose();
+        col.Parar();
+        Application.Exit();
     }
 
     protected override CreateParams CreateParams
@@ -1638,7 +1774,7 @@ class Widget : Form
         Cursor = Cursors.WaitCursor;
         var erro = Atualizador.Instalar(r);
         Cursor = Cursors.Default;
-        if (erro == null) { col.Parar(); Application.Exit(); return; }
+        if (erro == null) { Sair(); return; }
         if (Aviso("Não consegui atualizar sozinho: " + erro + "\n\nAbrir a página da versão nova para baixar?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes && r.Pagina != null)
             try { Process.Start(r.Pagina); } catch { }
     }
@@ -1705,20 +1841,162 @@ class Widget : Form
         return col.Aparelhos.Sum(a => LarguraDe(a)) + 4;
     }
 
-    // Filho da barra de tarefas, logo a esquerda do clima (ou da bandeja); encolhe a area
-    // dos botoes para abrir espaco. Refaz sozinho se o Explorer reiniciar: a barra velha leva a
-    // nossa janela junto quando morre, entao o relogio (que nao depende da janela) cria outra
-    // assim que a barra nova aparece.
-    void Encaixar()
+    static bool? cacheWin11;
+
+    static bool EhWindows11()
     {
-        if (IsDisposed) return;
+        if (cacheWin11.HasValue) return cacheWin11.Value;
+        try
+        {
+            using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+            {
+                int build;
+                if (k != null && int.TryParse(k.GetValue("CurrentBuildNumber") as string, out build) && build >= 22000)
+                {
+                    cacheWin11 = true;
+                    return true;
+                }
+            }
+        }
+        catch { }
+        cacheWin11 = false;
+        return false;
+    }
+
+    static bool BarraClara()
+    {
+        try
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+            {
+                object v = k == null ? null : k.GetValue("SystemUsesLightTheme");
+                return v is int && (int)v == 1;
+            }
+        }
+        catch { return false; }
+    }
+
+    static bool BarraNaFrente(IntPtr self, IntPtr tray)
+    {
+        int guard = 0;
+        for (IntPtr h = N.GetWindow(self, 3); h != IntPtr.Zero && guard++ < 500; h = N.GetWindow(h, 3))
+            if (h == tray) return true;
+        return false;
+    }
+
+    static bool EmTelaCheia(IntPtr tray, IntPtr self, IntPtr det)
+    {
+        int state;
+        try
+        {
+            if (N.SHQueryUserNotificationState(out state) == 0 && (state == 3 || state == 4))
+                return true;
+        }
+        catch { }
+        IntPtr fg = N.GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == tray || fg == self || fg == det) return false;
+        uint pidFg, pidTray;
+        N.GetWindowThreadProcessId(fg, out pidFg);
+        N.GetWindowThreadProcessId(tray, out pidTray);
+        if (pidFg != 0 && pidFg == pidTray) return false;
+        var cls = new System.Text.StringBuilder(64);
+        N.GetClassName(fg, cls, cls.Capacity);
+        string c = cls.ToString();
+        if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" ||
+            c == "TopLevelWindowForOverflowXamlIsland" || c == "XamlExplorerHostIslandWindow_WASDK" ||
+            c == "Windows.UI.Core.CoreWindow")
+            return false;
+        N.RECT rf;
+        if (!N.GetWindowRect(fg, out rf)) return false;
+        var scr = Screen.FromHandle(tray).Bounds;
+        return rf.Left <= scr.Left && rf.Top <= scr.Top && rf.Right >= scr.Right && rf.Bottom >= scr.Bottom;
+    }
+
+    float Escala()
+    {
+        try { using (var g = CreateGraphics()) return Math.Max(1f, g.DpiX / 96f); }
+        catch { return 1f; }
+    }
+
+    // No Windows 10: filha da barra de tarefas, logo a esquerda do clima (ou da bandeja), encolhendo
+    // a area dos botoes. No Windows 11 (barra XAML/DirectComposition): janela top-level flutuante
+    // posicionada sobre a barra, com ocultacao automatica em tela cheia e arraste horizontal.
+    // Devolve true se ja redesenhou o bitmap nesta chamada.
+    bool Encaixar()
+    {
+        if (IsDisposed) return false;
         IntPtr tray = N.FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero) return;
+        if (tray == IntPtr.Zero) return false;
         // barra recem-criada pelo Explorer ainda sem tamanho: espera o proximo tique
         // (desenhar com altura 0 dava "Parametro invalido" no Bitmap)
         N.RECT rt; N.GetWindowRect(tray, out rt);
-        if (rt.Right - rt.Left <= 0 || rt.Bottom - rt.Top <= 0 || !N.IsWindowVisible(tray)) return;
-        if (!IsHandleCreated) { CreateHandle(); barra = IntPtr.Zero; }
+        if (rt.Right - rt.Left <= 0 || rt.Bottom - rt.Top <= 0 || !N.IsWindowVisible(tray))
+        {
+            if (modoWin11 && IsHandleCreated && N.IsWindowVisible(Handle)) N.ShowWindow(Handle, 0);
+            return false;
+        }
+        if (!IsHandleCreated) { CreateHandle(); barra = IntPtr.Zero; desenhado = false; }
+
+        bool win11 = EhWindows11() || N.FindWindowEx(tray, IntPtr.Zero, "Windows.UI.Composition.DesktopWindowContentBridge", null) != IntPtr.Zero || N.FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null) == IntPtr.Zero;
+        modoWin11 = win11;
+
+        if (win11)
+        {
+            var scr = Screen.FromHandle(tray).Bounds;
+            bool recolhida = rt.Top >= scr.Bottom - 4;
+            IntPtr detH = detalhes.IsHandleCreated ? detalhes.Handle : IntPtr.Zero;
+            if (recolhida || EmTelaCheia(tray, Handle, detH))
+            {
+                if (N.IsWindowVisible(Handle)) N.ShowWindow(Handle, 0);
+                return false;
+            }
+
+            if (N.GetParent(Handle) != IntPtr.Zero || barra != tray)
+            {
+                if (N.GetParent(Handle) != IntPtr.Zero) N.SetParent(Handle, IntPtr.Zero);
+                long st = N.GetWindowLongPtr(Handle, -16).ToInt64();
+                st = (st & ~0x40000000L) | unchecked((long)0x80000000L) | 0x10000000L; // WS_POPUP | WS_VISIBLE
+                N.SetWindowLongPtr(Handle, -16, new IntPtr(st));
+                // Owner = Shell_TrayWnd (GWLP_HWNDPARENT = -8): o DWM garante que o widget nunca fique atras da barra
+                N.SetWindowLongPtr(Handle, -8, tray);
+                barra = tray;
+                onde = Rectangle.Empty;
+                desenhado = false;
+            }
+
+            int ancora = int.MaxValue;
+            IntPtr tn = N.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+            if (tn != IntPtr.Zero && N.IsWindowVisible(tn))
+            {
+                N.RECT r; N.GetWindowRect(tn, out r);
+                if (r.Right > r.Left && r.Left > rt.Left + 100 && r.Left < rt.Right - 40)
+                    ancora = r.Left;
+            }
+            if (ancora == int.MaxValue) ancora = rt.Right - (int)(320 * Escala());
+
+            largura = LarguraTotal();
+            int alt = rt.Bottom - rt.Top;
+            int xTela = Math.Max(rt.Left + 4, Math.Min(rt.Right - largura - 4, ancora - largura - 4 + offsetX));
+            var novo = new Rectangle(xTela, rt.Top, largura, alt);
+            bool vis = N.IsWindowVisible(Handle);
+            if (novo != onde || !vis)
+            {
+                bool tamMudou = novo.Width != onde.Width || novo.Height != onde.Height || !desenhado;
+                uint flags = 0x0010 | (vis ? 0u : 0x0040u); // SWP_NOACTIVATE | SWP_SHOWWINDOW se invisivel
+                bool zMudar = !vis || BarraNaFrente(Handle, tray);
+                if (!zMudar) flags |= 0x0004;               // SWP_NOZORDER: evita brigar com flyouts (^)
+                N.SetWindowPos(Handle, zMudar ? new IntPtr(-1) : IntPtr.Zero, novo.X, novo.Y, novo.Width, novo.Height, flags);
+                onde = novo;
+                if (tamMudou) { Desenhar(); return true; }
+            }
+            else if (BarraNaFrente(Handle, tray))
+            {
+                // So re-eleva se a barra realmente passou na frente do widget (nao quando um popup como ^ abriu)
+                N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+            }
+            return false;
+        }
+
         if (tray != barra || N.GetParent(Handle) != tray)
         {
             N.SetParent(Handle, tray);
@@ -1727,27 +2005,30 @@ class Widget : Form
             N.SetWindowLongPtr(Handle, -16, new IntPtr(st));
             barra = tray;
             onde = Rectangle.Empty;
+            desenhado = false;
         }
 
-        int ancora = int.MaxValue;
+        int ancora10 = int.MaxValue;
         foreach (var cls in new[] { "DynamicContent2", "TrayNotifyWnd" })
         {
             IntPtr h = N.FindWindowEx(tray, IntPtr.Zero, cls, null);
             if (h == IntPtr.Zero || !N.IsWindowVisible(h)) continue;
             N.RECT r; N.GetWindowRect(h, out r);
-            if (r.Right > r.Left) ancora = Math.Min(ancora, r.Left);
+            if (r.Right > r.Left) ancora10 = Math.Min(ancora10, r.Left);
         }
-        if (ancora == int.MaxValue) ancora = rt.Right - 300;
+        if (ancora10 == int.MaxValue) ancora10 = rt.Right - 300;
 
         largura = LarguraTotal();
-        int alt = rt.Bottom - rt.Top;
-        int x = ancora - largura - 4 - rt.Left;
-        var novo = new Rectangle(x, 0, largura, alt);
-        if (novo != onde)
+        int alt10 = rt.Bottom - rt.Top;
+        int x = ancora10 - largura - 4 - rt.Left;
+        var novo10 = new Rectangle(x, 0, largura, alt10);
+        bool desenhou10 = false;
+        if (novo10 != onde)
         {
-            N.SetWindowPos(Handle, IntPtr.Zero, novo.X, novo.Y, novo.Width, novo.Height, 0x0010 | 0x0004 | 0x0040);
-            onde = novo;
+            N.SetWindowPos(Handle, IntPtr.Zero, novo10.X, novo10.Y, novo10.Width, novo10.Height, 0x0010 | 0x0004 | 0x0040);
+            onde = novo10;
             Desenhar();
+            desenhou10 = true;
         }
 
         IntPtr rebar = N.FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
@@ -1758,12 +2039,14 @@ class Widget : Form
             if (rr.Right > limite)
                 N.SetWindowPos(rebar, IntPtr.Zero, rr.Left - rt.Left, rr.Top - rt.Top, limite - rr.Left, rr.Bottom - rr.Top, 0x0010 | 0x0004);
         }
+        return desenhou10;
     }
 
     void Desenhar()
     {
         if (onde.Width <= 0 || onde.Height <= 0) return;
         int W = onde.Width, H = onde.Height;
+        bool claro = BarraClara();
         using (var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
         {
             using (var g = Graphics.FromImage(bmp))
@@ -1771,7 +2054,13 @@ class Widget : Form
                 g.Clear(Color.FromArgb(1, 0, 0, 0));
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                if (sobre) using (var hb = new SolidBrush(Color.FromArgb(28, 255, 255, 255))) g.FillRectangle(hb, 0, 0, W, H);
+                if (sobre)
+                {
+                    var corHover = claro ? Color.FromArgb(24, 0, 0, 0) : Color.FromArgb(28, 255, 255, 255);
+                    using (var hb = new SolidBrush(corHover))
+                    using (var hp = Visual.Arredondado(new RectangleF(1, 4, W - 2, H - 8), 6f))
+                        g.FillPath(hb, hp);
+                }
 
                 using (var fIcone = new Font("Segoe MDL2 Assets", 16f, GraphicsUnit.Pixel))
                 using (var fGrande = new Font("Segoe UI", 12.5f, GraphicsUnit.Pixel))
@@ -1790,7 +2079,7 @@ class Widget : Form
                     foreach (var a in col.Aparelhos)
                     {
                         int w = LarguraDe(a);
-                        Bloco(g, a, x, w, H, fIcone, fGrande, fPeq, fRot);
+                        Bloco(g, a, x, w, H, claro, fIcone, fGrande, fPeq, fRot);
                         x += w;
                     }
                     if (Atualizador.Disponivel != null)            // versao nova: ponto amarelo no canto
@@ -1801,24 +2090,27 @@ class Widget : Form
                 }
             }
             Aplicar(bmp);
+            desenhado = true;
         }
     }
 
-    static void Bloco(Graphics g, Aparelho a, float x, int w, int H, Font fIcone, Font fGrande, Font fPeq, Font fRot)
+    static void Bloco(Graphics g, Aparelho a, float x, int w, int H, bool claro, Font fIcone, Font fGrande, Font fPeq, Font fRot)
     {
         var naBarra = a.Valores.Where(v => v.NaBarra).ToList();
-        using (var bIcone = new SolidBrush(Visual.Cor(a.Menor) == Color.FromArgb(255, 255, 255) ? Color.FromArgb(230, 230, 230) : Visual.Cor(a.Menor)))
+        var corIc = Visual.CorBarra(a.Menor, claro);
+        if (!claro && corIc == Color.FromArgb(255, 255, 255)) corIc = Color.FromArgb(230, 230, 230);
+        using (var bIcone = new SolidBrush(corIc))
         {
             var t = g.MeasureString(Visual.Glifo(a.Tipo), fIcone);
             g.DrawString(Visual.Glifo(a.Tipo), fIcone, bIcone, x + 2, (H - t.Height) / 2f + 1);
         }
-        var contorno = Color.FromArgb(200, 200, 200, 200);
+        var contorno = claro ? Color.FromArgb(180, 60, 60, 60) : Color.FromArgb(200, 200, 200, 200);
         float cx = x + 24;
         if (naBarra.Count == 1)
         {
             var v = naBarra[0];
             Visual.Pilha(g, cx, H / 2f - 4.5f, 15, 9, v.Nivel, v.Carregando, contorno);
-            using (var b = new SolidBrush(Visual.Cor(v.Nivel)))
+            using (var b = new SolidBrush(Visual.CorBarra(v.Nivel, claro)))
             {
                 var t = g.MeasureString(Visual.Texto(v), fGrande);
                 g.DrawString(Visual.Texto(v), fGrande, b, cx + 19, (H - t.Height) / 2f);
@@ -1830,13 +2122,13 @@ class Widget : Form
             {
                 var v = naBarra[i];
                 float cy = H / 2f + (i == 0 ? -8.5f : 8.5f);
-                using (var cinza = new SolidBrush(Color.FromArgb(175, 175, 175)))
+                using (var cinza = new SolidBrush(claro ? Color.FromArgb(100, 100, 100) : Color.FromArgb(175, 175, 175)))
                 {
                     var tr = g.MeasureString(v.Rotulo, fRot);
                     g.DrawString(v.Rotulo, fRot, cinza, cx, cy - tr.Height / 2f);
                 }
                 Visual.Pilha(g, cx + 13, cy - 3.5f, 13, 7, v.Nivel, v.Carregando, contorno);
-                using (var b = new SolidBrush(Visual.Cor(v.Nivel)))
+                using (var b = new SolidBrush(Visual.CorBarra(v.Nivel, claro)))
                 {
                     var t = g.MeasureString(Visual.Texto(v), fPeq);
                     g.DrawString(Visual.Texto(v), fPeq, b, cx + 30, cy - t.Height / 2f);
@@ -1862,7 +2154,14 @@ class Widget : Form
     void AtualizarDica()
     {
         string aviso = Atualizador.Disponivel == null ? "" : "Versão nova disponível: " + Atualizador.Disponivel.Tag.TrimStart('v') + " (clique direito > Atualizar)\n\n";
-        if (col.Aparelhos.Count == 0) { dica.SetToolTip(this, aviso + "Nenhum aparelho sem fio com bateria conectado"); return; }
+        string textoDica;
+        if (col.Aparelhos.Count == 0)
+        {
+            textoDica = aviso + "Nenhum aparelho sem fio com bateria conectado";
+            if (textoDica != ultimaDica) { dica.SetToolTip(this, textoDica); ultimaDica = textoDica; }
+            bandeja.Text = "Juicebar: nenhum aparelho conectado";
+            return;
+        }
         var linhas = new List<string>();
         if (aviso.Length > 0) linhas.Add(aviso.TrimEnd('\n') + "\n");
         foreach (var a in col.Aparelhos)
@@ -1875,7 +2174,17 @@ class Widget : Form
             }
         }
         linhas.Add("Atualizado às " + col.Atualizado.ToString("HH:mm:ss"));
-        dica.SetToolTip(this, string.Join("\n", linhas));
+        textoDica = string.Join("\n", linhas);
+        if (textoDica != ultimaDica) { dica.SetToolTip(this, textoDica); ultimaDica = textoDica; }
+
+        string resumo = "Juicebar: " + string.Join(" | ", col.Aparelhos.Select(a =>
+        {
+            var vals = a.Valores.Where(v => v.NaBarra && v.Nivel >= 0).Select(v => (v.Rotulo != "" ? v.Rotulo + " " : "") + v.Nivel + "%").ToList();
+            string nome = a.Nome.Split(' ')[0];
+            return vals.Count > 0 ? nome + " " + string.Join("/", vals) : nome;
+        }));
+        if (resumo.Length > 63) resumo = resumo.Substring(0, 60) + "...";
+        bandeja.Text = resumo;
     }
 }
 
@@ -1957,7 +2266,7 @@ class Detalhes : Form
             {
                 g.DrawString(Visual.Glifo(a.Tipo), fIcone, branco, 18, y + 2);
                 g.DrawString(a.Nome, fNome, branco, 50, y);
-                g.DrawString(a.Fonte == "Fast Pair" ? "cada lado pelo Fast Pair" : a.Fonte == "Logitech" ? "pelo receptor Logitech" : a.Fonte == "USB" ? "pelo padrão USB de bateria" : a.Fonte == "Razer" ? "pelo receptor Razer" : "pelo Windows", fPeq, cinza, 50, y + 20);
+                g.DrawString(a.Fonte == "Fast Pair" ? "cada lado pelo Fast Pair" : a.Fonte == "Logitech" ? "pelo receptor Logitech" : a.Fonte == "USB" ? "pelo padrão USB de bateria" : a.Fonte == "Razer" ? "pelo receptor Razer" : a.Fonte == "Compx" ? "pelo receptor Compx" : a.Fonte == "Attack Shark" ? "pelo receptor Attack Shark" : "pelo Windows", fPeq, cinza, 50, y + 20);
                 y += 44;
                 foreach (var v in a.Valores)
                 {
@@ -2019,6 +2328,12 @@ static class N
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr o);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int max);
+    [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
 }
 
 // ================================================================ atualizacoes (releases do GitHub)
