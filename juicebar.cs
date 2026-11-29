@@ -838,35 +838,76 @@ static class AttackShark
         return true;
     }
 
-    // le ate 5 avisos em ate 5 s e fica com a tensao que mais apareceu
+    // le aviso de bateria; assim que decodificar com sucesso, ja retorna para nao travar
     public static bool Ler(Hid.Colecao c, out int nivel, out bool carregando, out int mv, out string estado)
     {
         nivel = -1; carregando = false; mv = 0; estado = "dormindo";
         var h = Hid.AbrirLeitura(c.Caminho);
         if (h.IsInvalid) { h.Dispose(); estado = "não abriu"; return false; }
-        var lidos = new List<byte[]>();
         using (var fs = new FileStream(h, FileAccess.Read, 1, true))
         {
-            var fim = DateTime.Now.AddMilliseconds(5000);
-            while (lidos.Count < 5)
+            var fim = DateTime.Now.AddMilliseconds(3000);
+            while (true)
             {
                 int resta = (int)(fim - DateTime.Now).TotalMilliseconds;
                 if (resta <= 0) break;
                 var b = new byte[Math.Max((int)c.InLen, 5)];
                 IAsyncResult ar;
                 try { ar = fs.BeginRead(b, 0, b.Length, null, null); } catch { break; }
-                if (!ar.AsyncWaitHandle.WaitOne(resta)) break;      // fechar o arquivo cancela a leitura pendente
+                if (!ar.AsyncWaitHandle.WaitOne(Math.Min(resta, 1500))) break;      // espera aviso do mouse
                 int n;
                 try { n = fs.EndRead(ar); } catch { break; }
                 int nv, m; bool cr;
-                if (n >= 4 && Decodificar(b, out nv, out cr, out m)) lidos.Add(b);
+                if (n >= 4 && Decodificar(b, out nv, out cr, out m))
+                {
+                    nivel = nv; carregando = cr; mv = m;
+                    estado = "ok";
+                    return true;
+                }
             }
         }
-        if (lidos.Count == 0) return false;
-        var moda = lidos.GroupBy(b => b[2] << 8 | (b[3] & 1)).OrderByDescending(gr => gr.Count()).ThenByDescending(gr => lidos.LastIndexOf(gr.Last())).First().Last();
-        Decodificar(moda, out nivel, out carregando, out mv);
-        estado = "ok";
-        return true;
+        return false;
+    }
+
+    // Cache em disco da bateria do Attack Shark X3 (persistido entre reinicializações do Windows)
+    static string ArqCacheAttackShark { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Juicebar", "mouse_cache.txt"); } }
+    public static int CacheNivel = -1;
+    public static bool CacheCarregando;
+    public static int CacheMv;
+    public static DateTime CacheHora = DateTime.MinValue;
+    static bool cacheCarregado;
+
+    public static void CarregarCache()
+    {
+        if (cacheCarregado) return;
+        cacheCarregado = true;
+        try
+        {
+            if (!File.Exists(ArqCacheAttackShark)) return;
+            var l = File.ReadAllText(ArqCacheAttackShark).Trim().Split('\t');
+            if (l.Length >= 4)
+            {
+                int.TryParse(l[0], out CacheNivel);
+                bool.TryParse(l[1], out CacheCarregando);
+                int.TryParse(l[2], out CacheMv);
+                long t;
+                if (long.TryParse(l[3], out t)) CacheHora = new DateTime(t);
+            }
+        }
+        catch { }
+    }
+
+    public static void SalvarCache(int nivel, bool carregando, int mv)
+    {
+        if (nivel < 0) return;
+        CacheNivel = nivel; CacheCarregando = carregando; CacheMv = mv; CacheHora = DateTime.Now;
+        try
+        {
+            string dir = Path.GetDirectoryName(ArqCacheAttackShark);
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(ArqCacheAttackShark, string.Format("{0}\t{1}\t{2}\t{3}", nivel, carregando, mv, CacheHora.Ticks));
+        }
+        catch { }
     }
 }
 
@@ -1163,13 +1204,23 @@ static class Receptores
             // 5. Attack Shark X3 (so leitura da colecao de status)
             if (!lido && AttackShark.Eh(c0.Vid, c0.Pid))
             {
+                AttackShark.CarregarCache();
                 foreach (var c in cols.Where(x => x.UsagePage == 0x000A && x.InLen >= 5))
                 {
                     int n, mv; bool carr; string estado; bool ok = false;
                     try { ok = AttackShark.Ler(c, out n, out carr, out mv, out estado); } catch (Exception ex) { n = -1; carr = false; mv = 0; estado = "erro: " + ex.Message; }
+                    if (ok)
+                    {
+                        AttackShark.SalvarCache(n, carr, mv);
+                    }
+                    else if (AttackShark.CacheNivel >= 0)
+                    {
+                        n = AttackShark.CacheNivel; carr = AttackShark.CacheCarregando; mv = AttackShark.CacheMv; ok = true;
+                        estado = "cache (" + estado + ")";
+                    }
                     d.AppendLine(string.Format("   Attack Shark {0:X4}/{1:X4}: {2}", c.UsagePage, c.Usage,
-                        ok ? string.Format("{0}{1} ({2} mV)", n < 0 ? "--" : n + "%", carr ? " carregando" : "", mv) : estado == "dormindo" ? "mouse dormindo ou desligado" : estado));
-                    if (!ok) { if (estado == "dormindo") lido = true; continue; }
+                        ok ? string.Format("{0}{1} ({2} mV)", n < 0 ? "--" : n + "%", carr ? " carregando" : "", mv) : estado));
+                    if (!ok) continue;
                     // tipo fixo: a colecao de configuracao usa a pagina 0x0B e enganaria o TipoPelaColecao
                     var a = new Aparelho { Id = "attackshark:" + c0.Vid.ToString("X4"), Nome = "Attack Shark X3", Tipo = Tipo.Mouse, Fonte = "Attack Shark" };
                     a.Valores.Add(new Valor { Rotulo = "", Nivel = n, Carregando = carr });
@@ -1313,13 +1364,14 @@ class Coletor
                     if (lerGatt || !gattCache.ContainsKey(x.EnderecoLE)) gattCache[x.EnderecoLE] = Gatt.Ler(x.EnderecoLE);
                     x.Bat = gattCache[x.EnderecoLE];
                 }
-                bool lerUsb = ciclo % 4 == 1;                      // USB: a cada ~1 min
+                // Nos primeiros ciclos le o USB a cada ciclo para achar o mouse rapido; depois a cada ~30s
+                bool lerUsb = ciclo <= 3 || ciclo % 2 == 1;
                 if (lerUsb)
                 {
-                    // posta Bluetooth logo para nao esperar ate 5 s do receptor 2.4 GHz ao abrir
+                    // posta Bluetooth logo para nao esperar o receptor 2.4 GHz
                     Postar(() => { grupos = g; Montar(); });
                     Receptores.Resultado u = null;
-                    Receptores.ComPrazo(() => { u = Receptores.Ler(); }, 90000);
+                    Receptores.ComPrazo(() => { u = Receptores.Ler(); }, 30000);
                     if (u != null) Postar(() => { usb = Manter(usb, u); Montar(); });
                 }
                 else
@@ -1568,9 +1620,6 @@ class Widget : Form
     bool desenhado;
     string ultimaDica;
     Font fonteMenuRegular, fonteMenuNegrito;
-    N.WinEventDelegate hookCb;
-    IntPtr hookFg, hookTray;
-    uint hookPidTray;
 
     static string ArqPosicao { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "posicao.txt"); } }
 
@@ -1680,41 +1729,12 @@ class Widget : Form
         MouseEnter += (s, e) => { sobre = true; Desenhar(); };
         MouseLeave += (s, e) => { sobre = false; Desenhar(); };
 
-        relogio.Interval = EhWindows11() ? 250 : 1500;
+        relogio.Interval = 1000;
         relogio.Tick += (s, e) => { if (!menu.Visible && !arrastando) Encaixar(); };
-    }
-
-    void InstalarHooks(IntPtr tray)
-    {
-        if (!modoWin11) return;
-        if (hookCb == null) hookCb = AoEventoJanela;
-        if (hookFg == IntPtr.Zero) hookFg = N.SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, hookCb, 0, 0, 0);
-        uint pidTray;
-        N.GetWindowThreadProcessId(tray, out pidTray);
-        if (pidTray != 0 && pidTray != hookPidTray)
-        {
-            if (hookTray != IntPtr.Zero) { N.UnhookWinEvent(hookTray); hookTray = IntPtr.Zero; }
-            hookTray = N.SetWinEventHook(0x8004, 0x8004, IntPtr.Zero, hookCb, pidTray, 0, 0);
-            hookPidTray = pidTray;
-        }
-    }
-
-    void RemoverHooks()
-    {
-        if (hookFg != IntPtr.Zero) { N.UnhookWinEvent(hookFg); hookFg = IntPtr.Zero; }
-        if (hookTray != IntPtr.Zero) { N.UnhookWinEvent(hookTray); hookTray = IntPtr.Zero; }
-        hookPidTray = 0;
-    }
-
-    void AoEventoJanela(IntPtr hook, uint evento, IntPtr hwnd, int idObj, int idChild, uint thread, uint tempo)
-    {
-        if (IsDisposed || menu.Visible || arrastando) return;
-        if (evento == 0x0003 || (evento == 0x8004 && idObj == 0 && (hwnd == barra || hwnd == IntPtr.Zero))) Encaixar();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        RemoverHooks();
         bandeja.Visible = false;
         bandeja.Dispose();
         if (fonteMenuRegular != null) fonteMenuRegular.Dispose();
@@ -1726,7 +1746,6 @@ class Widget : Form
     {
         relogio.Stop();
         checagem.Stop();
-        RemoverHooks();
         bandeja.Visible = false;
         bandeja.Dispose();
         col.Parar();
@@ -1911,14 +1930,6 @@ class Widget : Form
         catch { return false; }
     }
 
-    static bool BarraNaFrente(IntPtr self, IntPtr tray)
-    {
-        int guard = 0;
-        for (IntPtr h = N.GetWindow(self, 3); h != IntPtr.Zero && guard++ < 500; h = N.GetWindow(h, 3))
-            if (h == tray) return true;
-        return false;
-    }
-
     static bool EmTelaCheia(IntPtr tray, IntPtr self, IntPtr det)
     {
         int state;
@@ -1942,7 +1953,8 @@ class Widget : Form
         if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" ||
             c == "TopLevelWindowForOverflowXamlIsland" || c == "XamlExplorerHostIslandWindow_WASDK" ||
             c == "Windows.UI.Core.CoreWindow" || c == "Xaml_WindowedPopupClass" ||
-            c == "MultitaskingViewFrame" || c == "Shell_InputSwitchTopLevelWindow" || c == "TaskListThumbnailWnd")
+            c == "MultitaskingViewFrame" || c == "Shell_InputSwitchTopLevelWindow" || c == "TaskListThumbnailWnd" ||
+            c == "ThumbnailDeviceHelperWnd" || c == "ApplicationFrameWindow" || c.StartsWith("EdgeUiInput"))
             return false;
         N.RECT rf;
         if (!N.GetWindowRect(fg, out rf)) return false;
@@ -1995,13 +2007,10 @@ class Widget : Form
                 long st = N.GetWindowLongPtr(Handle, -16).ToInt64();
                 st = (st & ~0x40000000L) | unchecked((long)0x80000000L) | 0x10000000L; // WS_POPUP | WS_VISIBLE
                 N.SetWindowLongPtr(Handle, -16, new IntPtr(st));
-                // Owner = Shell_TrayWnd (GWLP_HWNDPARENT = -8): o DWM garante que o widget nunca fique atras da barra
-                N.SetWindowLongPtr(Handle, -8, tray);
                 barra = tray;
                 onde = Rectangle.Empty;
                 desenhado = false;
             }
-            InstalarHooks(tray);
 
             int ancora = int.MaxValue;
             IntPtr tn = N.FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
@@ -2018,28 +2027,12 @@ class Widget : Form
             int xTela = Math.Max(rt.Left + 4, Math.Min(rt.Right - largura - 4, ancora - largura - 4 + offsetX));
             var novo = new Rectangle(xTela, rt.Top, largura, alt);
             bool vis = N.IsWindowVisible(Handle);
-            bool perdeuTopMost = (N.GetWindowLongPtr(Handle, -20).ToInt64() & 0x8L) == 0;
-            bool zMudar = !vis || perdeuTopMost || BarraNaFrente(Handle, tray);
-            if (novo != onde || !vis)
+            if (novo != onde || !vis || !desenhado)
             {
-                bool tamMudou = novo.Width != onde.Width || novo.Height != onde.Height || !desenhado;
                 onde = novo;
-                if (tamMudou)
-                {
-                    // UpdateLayeredWindow aplica posicao + tamanho + bitmap atomicamente, evitando piscar no resize
-                    Desenhar();
-                    if (zMudar)
-                        N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | (vis ? 0u : 0x0040u));
-                    return true;
-                }
-                uint flags = 0x0010 | (vis ? 0u : 0x0040u); // SWP_NOACTIVATE | SWP_SHOWWINDOW se invisivel
-                if (!zMudar) flags |= 0x0004;               // SWP_NOZORDER: evita brigar com flyouts (^)
-                N.SetWindowPos(Handle, zMudar ? new IntPtr(-1) : IntPtr.Zero, novo.X, novo.Y, novo.Width, novo.Height, flags);
-            }
-            else if (zMudar)
-            {
-                // So re-eleva se a barra realmente passou na frente do widget (nao quando um popup como ^ abriu)
-                N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                Desenhar();
+                N.SetWindowPos(Handle, new IntPtr(-1), novo.X, novo.Y, novo.Width, novo.Height, 0x0010 | (vis ? 0u : 0x0040u));
+                return true;
             }
             return false;
         }
@@ -2506,28 +2499,65 @@ static class Atualizador
     }
 }
 
-// "Iniciar com o Windows": entrada Juicebar em HKCU\...\Run apontando para este .exe
+// "Iniciar com o Windows": entrada Juicebar em HKCU\...\Run e atalho na pasta Startup do usuário
 static class Inicio
 {
     const string CHAVE = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string Exe { get { return "\"" + Application.ExecutablePath + "\""; } }
+    static string AtalhoStartup { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "Juicebar.lnk"); } }
 
     public static bool Ligado()
     {
-        using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(CHAVE))
+        try
         {
-            var v = k == null ? null : k.GetValue("Juicebar") as string;
-            return v != null && string.Equals(v.Trim('"'), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase);
+            using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(CHAVE))
+            {
+                var v = k == null ? null : k.GetValue("Juicebar") as string;
+                if (v != null && string.Equals(v.Trim('"'), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) return true;
+            }
         }
+        catch { }
+        return File.Exists(AtalhoStartup);
+    }
+
+    public static void Garantir()
+    {
+        if (!Ligado()) Ligar(true);
     }
 
     public static void Ligar(bool sim)
     {
-        using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(CHAVE))
+        try
         {
-            if (sim) k.SetValue("Juicebar", Exe);
-            else if (k.GetValue("Juicebar") != null) k.DeleteValue("Juicebar");
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(CHAVE))
+            {
+                if (sim) k.SetValue("Juicebar", Exe);
+                else if (k.GetValue("Juicebar") != null) k.DeleteValue("Juicebar");
+            }
         }
+        catch { }
+
+        try
+        {
+            if (sim)
+            {
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType != null)
+                {
+                    dynamic shell = Activator.CreateInstance(shellType);
+                    dynamic shortcut = shell.CreateShortcut(AtalhoStartup);
+                    shortcut.TargetPath = Application.ExecutablePath;
+                    shortcut.WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath);
+                    shortcut.Description = "Bateria dos aparelhos sem fio na barra de tarefas";
+                    shortcut.Save();
+                }
+            }
+            else
+            {
+                if (File.Exists(AtalhoStartup)) File.Delete(AtalhoStartup);
+            }
+        }
+        catch { }
     }
 }
 
@@ -2591,6 +2621,10 @@ static class Testes
         Conferir("Attack Shark cabo (5,00 V) = carregando sem %", "-1|True", AttackShark.Decodificar(new byte[] { 0x03, 0x10, 0x50, 0x00, 0x0C }, out an, out ac, out amv) ? an + "|" + ac : "sem leitura");
         Conferir("Attack Shark 4,20 V = 100%", 100, AttackShark.PorTensao(4.2));
         Conferir("Attack Shark 3,80 V = 35%", 35, AttackShark.PorTensao(3.8));
+        AttackShark.SalvarCache(70, false, 4000);
+        AttackShark.CacheNivel = -1;
+        AttackShark.CarregarCache();
+        Conferir("Attack Shark cache persistido", 70, AttackShark.CacheNivel);
 
         // Compx: pedidos conferidos com o receptor 3554:F5D5 real (Redragon M916 Pro)
         Conferir("Compx pedido status", "08-03-00-00-00-00-00-00-00-00-00-00-00-00-00-00-4A", BitConverter.ToString(Compx.Montar(Compx.STATUS)));
@@ -2718,6 +2752,7 @@ static class Programa
             }
             if (!novo) return;
             Atualizador.LimparVelho();
+            Inicio.Garantir();
             Coletor.Demo = args.Any(a => a.Equals("--demo", StringComparison.OrdinalIgnoreCase));
             N.SetProcessDPIAware();
             // erro inesperado na tela: grava em erros.log ao lado do .exe e segue, sem a caixa do .NET
