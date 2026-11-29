@@ -215,7 +215,7 @@ class FastPair
 
     public List<Leitura> Recentes()
     {
-        lock (porNome) return porNome.Values.Where(x => (DateTime.Now - x.Quando).TotalMinutes < 10).ToList();
+        lock (porNome) return porNome.Values.Where(x => (DateTime.Now - x.Quando).TotalSeconds < 30).ToList();
     }
 
     void Recebido(BluetoothLEAdvertisementWatcher s, BluetoothLEAdvertisementReceivedEventArgs e)
@@ -1325,6 +1325,14 @@ class Coletor
     {
         if (Demo) { Postar(MontarDemo); return null; }
         CarregarPiores();
+        AttackShark.CarregarCache();
+        if (AttackShark.CacheNivel >= 0)
+        {
+            var a = new Aparelho { Id = "attackshark:1D57", Nome = "Attack Shark X3", Tipo = Tipo.Mouse, Fonte = "Attack Shark" };
+            a.Valores.Add(new Valor { Rotulo = "", Nivel = AttackShark.CacheNivel, Carregando = AttackShark.CacheCarregando });
+            usb.Aparelhos.Add(a);
+            Montar();
+        }
         var erro = fp.Iniciar();
         FastPairErro = erro;
         Microsoft.Win32.SystemEvents.PowerModeChanged += AoMudarEnergia;
@@ -1930,13 +1938,23 @@ class Widget : Form
         catch { return false; }
     }
 
+    static bool BarraNaFrente(IntPtr self, IntPtr tray)
+    {
+        int guard = 0;
+        for (IntPtr h = N.GetWindow(self, 3); h != IntPtr.Zero && guard++ < 300; h = N.GetWindow(h, 3))
+            if (h == tray) return true;
+        return false;
+    }
+
     static bool EmTelaCheia(IntPtr tray, IntPtr self, IntPtr det)
     {
         int state;
         try
         {
-            if (N.SHQueryUserNotificationState(out state) == 0 && (state == 3 || state == 4))
+            if (N.SHQueryUserNotificationState(out state) == 0 && state == 3)
+            {
                 return true;
+            }
         }
         catch { }
         IntPtr fg = N.GetForegroundWindow();
@@ -1951,7 +1969,7 @@ class Widget : Form
         N.GetClassName(fg, cls, cls.Capacity);
         string c = cls.ToString();
         if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" ||
-            c == "TopLevelWindowForOverflowXamlIsland" || c == "XamlExplorerHostIslandWindow_WASDK" ||
+            c == "TopLevelWindowForOverflowXamlIsland" || c.StartsWith("XamlExplorerHostIslandWindow") ||
             c == "Windows.UI.Core.CoreWindow" || c == "Xaml_WindowedPopupClass" ||
             c == "MultitaskingViewFrame" || c == "Shell_InputSwitchTopLevelWindow" || c == "TaskListThumbnailWnd" ||
             c == "ThumbnailDeviceHelperWnd" || c == "ApplicationFrameWindow" || c.StartsWith("EdgeUiInput"))
@@ -2007,6 +2025,7 @@ class Widget : Form
                 long st = N.GetWindowLongPtr(Handle, -16).ToInt64();
                 st = (st & ~0x40000000L) | unchecked((long)0x80000000L) | 0x10000000L; // WS_POPUP | WS_VISIBLE
                 N.SetWindowLongPtr(Handle, -16, new IntPtr(st));
+                N.SetWindowLongPtr(Handle, -8, tray); // GWLP_HWNDPARENT = -8: vincula Owner = Shell_TrayWnd
                 barra = tray;
                 onde = Rectangle.Empty;
                 desenhado = false;
@@ -2027,7 +2046,8 @@ class Widget : Form
             int xTela = Math.Max(rt.Left + 4, Math.Min(rt.Right - largura - 4, ancora - largura - 4 + offsetX));
             var novo = new Rectangle(xTela, rt.Top, largura, alt);
             bool vis = N.IsWindowVisible(Handle);
-            if (novo != onde || !vis || !desenhado)
+            bool barraFrente = BarraNaFrente(Handle, tray);
+            if (novo != onde || !vis || !desenhado || barraFrente)
             {
                 onde = novo;
                 Desenhar();
