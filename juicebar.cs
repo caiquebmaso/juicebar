@@ -1627,6 +1627,8 @@ class Widget : Form
     int arrasteMouseX, arrasteOffset0, arrasteMaxDelta;
     bool desenhado;
     string ultimaDica;
+    readonly N.WinEventDelegate aoMudarFoco;   // guardado para o coletor de lixo nao levar
+    IntPtr ganchoFoco;
     Font fonteMenuRegular, fonteMenuNegrito;
 
     static string ArqPosicao { get { return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "posicao.txt"); } }
@@ -1737,12 +1739,17 @@ class Widget : Form
         MouseEnter += (s, e) => { sobre = true; Desenhar(); };
         MouseLeave += (s, e) => { sobre = false; Desenhar(); };
 
+        // clicar na barra a traz para cima do widget: volta na hora, sem esperar o relogio
+        aoMudarFoco = (h, ev, w, o, c, t, tm) => { if (modoWin11 && !IsDisposed && !menu.Visible && !arrastando) Encaixar(); };
+        ganchoFoco = N.SetWinEventHook(3, 3, IntPtr.Zero, aoMudarFoco, 0, 0, 2);   // EVENT_SYSTEM_FOREGROUND, fora do proprio processo
+
         relogio.Interval = 1000;
         relogio.Tick += (s, e) => { if (!menu.Visible && !arrastando) Encaixar(); };
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        if (ganchoFoco != IntPtr.Zero) { N.UnhookWinEvent(ganchoFoco); ganchoFoco = IntPtr.Zero; }
         bandeja.Visible = false;
         bandeja.Dispose();
         if (fonteMenuRegular != null) fonteMenuRegular.Dispose();
@@ -2019,13 +2026,14 @@ class Widget : Form
                 return false;
             }
 
-            if (N.GetParent(Handle) != IntPtr.Zero || barra != tray)
+            // so quando a barra muda. Sem dono: com a barra como dona, GetParent devolvia a barra e isto
+            // rodava a cada segundo, e o Windows passava o foco da barra para ca, fechando as miniaturas.
+            if (barra != tray)
             {
-                if (N.GetParent(Handle) != IntPtr.Zero) N.SetParent(Handle, IntPtr.Zero);
                 long st = N.GetWindowLongPtr(Handle, -16).ToInt64();
                 st = (st & ~0x40000000L) | unchecked((long)0x80000000L) | 0x10000000L; // WS_POPUP | WS_VISIBLE
                 N.SetWindowLongPtr(Handle, -16, new IntPtr(st));
-                N.SetWindowLongPtr(Handle, -8, tray); // GWLP_HWNDPARENT = -8: vincula Owner = Shell_TrayWnd
+                N.SetWindowLongPtr(Handle, -8, IntPtr.Zero); // GWLP_HWNDPARENT = -8: sem dono
                 barra = tray;
                 onde = Rectangle.Empty;
                 desenhado = false;
@@ -2051,7 +2059,12 @@ class Widget : Form
             {
                 onde = novo;
                 Desenhar();
-                N.SetWindowPos(Handle, new IntPtr(-1), novo.X, novo.Y, novo.Width, novo.Height, 0x0010 | (vis ? 0u : 0x0040u));
+                // logo acima da barra, e nao no topo de tudo: miniaturas e menus dela continuam na frente
+                IntPtr acima = barraFrente || !vis ? N.GetWindow(tray, 3) : IntPtr.Zero;     // GW_HWNDPREV
+                uint fl = 0x0010 | 0x0200 | (vis ? 0u : 0x0040u);                              // NOACTIVATE | NOOWNERZORDER
+                if (!barraFrente && vis || acima == Handle) fl |= 0x0004;                        // NOZORDER: ja esta acima
+                else if (acima == IntPtr.Zero) acima = new IntPtr(-1);
+                N.SetWindowPos(Handle, acima, novo.X, novo.Y, novo.Width, novo.Height, fl);
                 return true;
             }
             return false;
